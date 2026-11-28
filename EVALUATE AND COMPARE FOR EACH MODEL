@@ -1,0 +1,294 @@
+class BaseComparatorModel:
+    def __init__(self, name: str, paradigm: str, single_line_note: str):
+        self.name = name
+        self.paradigm = paradigm
+        self.single_line_note = single_line_note
+
+    def fit(self, X: np.ndarray, y: np.ndarray) -> "BaseComparatorModel":
+        raise NotImplementedError
+
+    def predict_proba(self, X: np.ndarray) -> np.ndarray:
+        raise NotImplementedError
+
+
+class LRComparator(BaseComparatorModel):
+    def __init__(self, C: float = 1.0, max_iter: int = 1000):
+        super().__init__(
+            name="Logistic Regression",
+            paradigm="Linear Supervised",
+            single_line_note="Fast, interpretable linear baseline that struggles with non-linear attack boundaries.",
+        )
+        self.model = LogisticRegression(C=C, max_iter=max_iter, class_weight="balanced")
+
+    def fit(self, X: np.ndarray, y: np.ndarray) -> "LRComparator":
+        self.model.fit(X, y)
+        return self
+
+    def predict_proba(self, X: np.ndarray) -> np.ndarray:
+        return self.model.predict_proba(X)[:, 1]
+
+
+class IFComparator(BaseComparatorModel):
+    def __init__(self, n_estimators: int = 150, contamination: float = 0.1, seed: int = 42):
+        super().__init__(
+            name="Isolation Forest",
+            paradigm="Unsupervised Anomaly",
+            single_line_note="Flags outlier flows from baseline density without attack labels, but misses subtle attacks.",
+        )
+        self.model = IsolationForest(
+            n_estimators=n_estimators, contamination=contamination, random_state=seed, n_jobs=-1
+        )
+
+    def fit(self, X: np.ndarray, y: np.ndarray) -> "IFComparator":
+        fit_X = X[y == 0] if np.sum(y == 0) > 50 else X
+        self.model.fit(fit_X)
+        return self
+
+    def predict_proba(self, X: np.ndarray) -> np.ndarray:
+        raw = -self.model.decision_function(X)
+        span = raw.max() - raw.min()
+        if span < 1e-9:
+            return np.zeros_like(raw)
+        return np.clip((raw - raw.min()) / span, 0.0, 1.0)
+
+
+class XGBComparator(BaseComparatorModel):
+    def __init__(
+        self, n_estimators: int = 200, max_depth: int = 6, learning_rate: float = 0.05, seed: int = 42
+    ):
+        super().__init__(
+            name="XGBoost",
+            paradigm="Gradient-Boosted Trees",
+            single_line_note="Strong non-linear tabular classifier achieving high F1 and ROC-AUC on structured flow features.",
+        )
+        self.model = XGBClassifier(
+            n_estimators=n_estimators,
+            max_depth=max_depth,
+            learning_rate=learning_rate,
+            subsample=0.8,
+            colsample_bytree=0.8,
+            eval_metric="logloss",
+            random_state=seed,
+            n_jobs=-1,
+        )
+
+    def fit(self, X: np.ndarray, y: np.ndarray) -> "XGBComparator":
+        self.model.fit(X, y)
+        return self
+
+    def predict_proba(self, X: np.ndarray) -> np.ndarray:
+        return self.model.predict_proba(X)[:, 1]
+
+
+class CausalGNNComparator(BaseComparatorModel):
+    """INCADET-inspired causal adjacency + replay edge reinforcement + GNN scorer."""
+
+    def __init__(
+        self,
+        edge_threshold: float = 0.25,
+        reinforcement_weight: float = 1.25,
+        hidden_dim: int = 32,
+        epochs: int = 20,
+        lr: float = 0.001,
+        replay_capacity: int = 500,
+        seed: int = 42,
+    ):
+        super().__init__(
+            name="Causal Graph + GNN",
+            paradigm="Causal + Graph NN",
+            single_line_note="Models relational dependencies and replay-reinforced edges to improve PRC-AUC and lower MAR.",
+        )
+        self.edge_threshold = edge_threshold
+        self.reinforcement_weight = reinforcement_weight
+        self.hidden_dim = hidden_dim
+        self.epochs = epochs
+        self.lr = lr
+        self.replay_capacity = replay_capacity
+        self.seed = seed
+        self.causal_adj: np.ndarray | None = None
+        self.replay_buffer: List[Tuple[np.ndarray, int]] = []
+        self.net: nn.Module | None = None
+
+    def _causal_matrix(self, X: np.ndarray) -> np.ndarray:
+        corr = np.nan_to_num(np.corrcoef(X, rowvar=False), nan=0.0)
+        adj = np.triu(np.abs(corr), k=1)
+        adj[adj < self.edge_threshold] = 0.0
+
+        if self.replay_buffer:
+            atk = np.array([x for x, lbl in self.replay_buffer if lbl == 1])
+            if len(atk) >= 2:
+                atk_corr = np.nan_to_num(np.corrcoef(atk, rowvar=False), nan=0.0)
+                atk_adj = np.triu(np.abs(atk_corr), k=1)
+                adj[(adj > 0) & (atk_adj >= self.edge_threshold)] *= self.reinforcement_weight
+
+        a_tilde = adj + np.eye(adj.shape[0])
+        deg = np.sum(a_tilde, axis=1)
+        d_inv_sqrt = np.diag(np.power(np.clip(deg, 1e-6, None), -0.5))
+        return d_inv_sqrt @ a_tilde @ d_inv_sqrt
+
+    def fit(self, X: np.ndarray, y: np.ndarray) -> "CausalGNNComparator":
+        set_seed(self.seed)
+        for i in range(min(len(X), self.replay_capacity)):
+            self.replay_buffer.append((X[i], int(y[i])))
+            if len(self.replay_buffer) > self.replay_capacity:
+                self.replay_buffer.pop(0)
+
+        self.causal_adj = self._causal_matrix(X)
+        self.net = nn.Sequential(
+            nn.Linear(X.shape[1], self.hidden_dim),
+            nn.ReLU(),
+            nn.Dropout(0.2),
+            nn.Linear(self.hidden_dim, 1),
+        )
+
+        x_prop = torch.tensor(X @ self.causal_adj.T, dtype=torch.float32)
+        y_t = torch.tensor(y.reshape(-1, 1), dtype=torch.float32)
+        pos_weight = max(float(np.sum(y == 0)), 1.0) / max(float(np.sum(y == 1)), 1.0)
+        criterion = nn.BCEWithLogitsLoss(pos_weight=torch.tensor([pos_weight], dtype=torch.float32))
+        optimizer = torch.optim.Adam(self.net.parameters(), lr=self.lr)
+
+        self.net.train()
+        for _ in range(self.epochs):
+            optimizer.zero_grad()
+            loss = criterion(self.net(x_prop), y_t)
+            loss.backward()
+            optimizer.step()
+        return self
+
+    def predict_proba(self, X: np.ndarray) -> np.ndarray:
+        assert self.net is not None and self.causal_adj is not None
+        self.net.eval()
+        with torch.no_grad():
+            x_prop = torch.tensor(X @ self.causal_adj.T, dtype=torch.float32)
+            return torch.sigmoid(self.net(x_prop)).squeeze(-1).numpy()
+
+
+def find_best_val_threshold(y_val: np.ndarray, val_probs: np.ndarray) -> float:
+    """Select threshold on validation split maximizing F1-score."""
+    best_th = 0.5
+    best_f1 = -1.0
+    for th in np.linspace(0.2, 0.8, 61):
+        score = f1_score(y_val, (val_probs >= th).astype(int), zero_division=0)
+        if score > best_f1:
+            best_f1 = score
+            best_th = float(th)
+    return round(best_th, 3)
+
+
+def evaluate_model_metrics(y_true: np.ndarray, y_prob: np.ndarray, threshold: float = 0.5) -> Dict[str, float]:
+    y_pred = (y_prob >= threshold).astype(int)
+    tn, fp, fn, tp = confusion_matrix(y_true, y_pred, labels=[0, 1]).ravel()
+    fpr = fp / (fp + tn) if (fp + tn) > 0 else 0.0
+    mar = fn / (fn + tp) if (fn + tp) > 0 else 0.0
+    return {
+        "Threshold": threshold,
+        "Accuracy": round(float(accuracy_score(y_true, y_pred)), 4),
+        "Precision": round(float(precision_score(y_true, y_pred, zero_division=0)), 4),
+        "Recall": round(float(recall_score(y_true, y_pred, zero_division=0)), 4),
+        "F1-Score": round(float(f1_score(y_true, y_pred, zero_division=0)), 4),
+        "ROC-AUC": round(float(roc_auc_score(y_true, y_prob)), 4),
+        "PRC-AUC": round(float(average_precision_score(y_true, y_prob)), 4),
+        "FPR": round(float(fpr), 4),
+        "MAR": round(float(mar), 4),
+    }
+
+
+def window_drift_evaluation(
+    X_test: np.ndarray,
+    y_test: np.ndarray,
+    probs_by_model: Dict[str, np.ndarray],
+    thresholds_by_model: Dict[str, float],
+    window_size: int = 150,
+) -> pd.DataFrame:
+    """Evaluate window-level F1, MAR, and JS divergence across sequential test windows."""
+    rows = []
+    prev_hist = None
+    for idx, start in enumerate(range(0, len(X_test) - window_size + 1, window_size)):
+        sl = slice(start, start + window_size)
+        w_x = X_test[sl]
+        w_y = y_test[sl]
+
+        hist, _ = np.histogram(np.abs(w_x.mean(axis=0)), bins=10)
+        dist = hist.astype(float) + 1e-9
+        dist /= dist.sum()
+        js_val = 0.0 if prev_hist is None else js_divergence(prev_hist, dist)
+        prev_hist = dist
+
+        for m_name, p_arr in probs_by_model.items():
+            th = thresholds_by_model[m_name]
+            pred_w = (p_arr[sl] >= th).astype(int)
+            tn, fp, fn, tp = confusion_matrix(w_y, pred_w, labels=[0, 1]).ravel()
+            mar_w = fn / (fn + tp) if (fn + tp) > 0 else 0.0
+            f1_w = f1_score(w_y, pred_w, zero_division=0)
+            rows.append(
+                {
+                    "Window": idx,
+                    "JS_Drift": round(js_val, 4),
+                    "Model": m_name,
+                    "Window_F1": round(float(f1_w), 4),
+                    "Window_MAR": round(float(mar_w), 4),
+                }
+            )
+    return pd.DataFrame(rows)
+
+
+def per_attack_category_recall(
+    attack_cats: np.ndarray,
+    y_true: np.ndarray,
+    probs_by_model: Dict[str, np.ndarray],
+    thresholds_by_model: Dict[str, float],
+) -> pd.DataFrame:
+    """Compute detection rate (Recall) for each attack category on test data."""
+    records = []
+    categories = sorted([c for c in np.unique(attack_cats) if c != "Normal"])
+    for cat in categories:
+        mask = (attack_cats == cat) & (y_true == 1)
+        if np.sum(mask) == 0:
+            continue
+        row = {"Attack_Category": cat, "Support": int(np.sum(mask))}
+        for m_name, p_arr in probs_by_model.items():
+            pred = (p_arr[mask] >= thresholds_by_model[m_name]).astype(int)
+            row[f"{m_name} Recall"] = round(float(np.mean(pred)), 4)
+        records.append(row)
+    return pd.DataFrame(records)
+
+
+def evaluate_and_compare_models(
+    models: List[BaseComparatorModel],
+    X_train: np.ndarray,
+    y_train: np.ndarray,
+    X_val: np.ndarray,
+    y_val: np.ndarray,
+    X_test: np.ndarray,
+    y_test: np.ndarray,
+) -> Tuple[pd.DataFrame, Dict[str, np.ndarray], Dict[str, float]]:
+    """Train, tune validation threshold, evaluate test metrics, and attach single-line notes."""
+    summary_rows = []
+    test_probs_map: Dict[str, np.ndarray] = {}
+    tuned_thresholds: Dict[str, float] = {}
+
+    for m in models:
+        m.fit(X_train, y_train)
+        v_probs = m.predict_proba(X_val)
+        t_probs = m.predict_proba(X_test)
+        test_probs_map[m.name] = t_probs
+
+        best_th = find_best_val_threshold(y_val, v_probs)
+        tuned_thresholds[m.name] = best_th
+
+        metrics = evaluate_model_metrics(y_test, t_probs, threshold=best_th)
+        summary_rows.append(
+            {
+                "Model": m.name,
+                "Paradigm": m.paradigm,
+                **metrics,
+                "Single_Line_Note": m.single_line_note,
+            }
+        )
+
+    comp_df = pd.DataFrame(summary_rows)
+    base_f1 = comp_df.loc[comp_df["Model"] == "Logistic Regression", "F1-Score"].iloc[0]
+    base_prc = comp_df.loc[comp_df["Model"] == "Logistic Regression", "PRC-AUC"].iloc[0]
+    comp_df["Delta_F1_vs_LR"] = (comp_df["F1-Score"] - base_f1).round(4)
+    comp_df["Delta_PRC_vs_LR"] = (comp_df["PRC-AUC"] - base_prc).round(4)
+    return comp_df, test_probs_map, tuned_thresholds
