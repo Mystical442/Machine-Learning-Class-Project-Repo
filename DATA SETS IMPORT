@@ -1,0 +1,158 @@
+def generate_synthetic_flows(
+    n_rows: int = 4500, seed: int = 42, drift_shift: float = 0.0
+) -> pd.DataFrame:
+    """Fallback synthetic generator matching UNSW-NB15 flow & attack_cat structure."""
+    rng = np.random.default_rng(seed)
+    labels = rng.binomial(1, 0.28, size=n_rows)
+    attack_cats = np.where(
+        labels == 0,
+        "Normal",
+        rng.choice(
+            ["DoS", "Exploits", "Reconnaissance", "Fuzzers", "Generic"],
+            size=n_rows,
+            p=[0.25, 0.30, 0.15, 0.15, 0.15],
+        ),
+    )
+
+    sload = rng.lognormal(mean=10.4 + drift_shift * (labels == 0), sigma=1.15, size=n_rows)
+    dload = rng.lognormal(mean=9.7, sigma=1.25, size=n_rows)
+    dur = rng.exponential(scale=0.85, size=n_rows)
+    sbytes = sload * np.clip(dur, 0.01, 10.0) / 8.0
+    dbytes = dload * np.clip(dur, 0.01, 10.0) / 8.0
+
+    atk_mask = labels == 1
+    sload[atk_mask] *= rng.uniform(2.0, 5.5, size=atk_mask.sum())
+    dur[atk_mask] *= rng.uniform(0.15, 0.75, size=atk_mask.sum())
+    sbytes[atk_mask] = sload[atk_mask] * np.clip(dur[atk_mask], 0.005, 5.0) / 8.0
+
+    rate = (sbytes + dbytes) / np.clip(dur, 0.005, None)
+    sttl = np.where(atk_mask, rng.choice([32, 64, 128, 254], size=n_rows), 64)
+    dttl = np.where(atk_mask, rng.choice([0, 63, 127], size=n_rows), 63)
+    smean = np.clip(sbytes / rng.integers(1, 40, size=n_rows), 20, 1500)
+    dmean = np.clip(dbytes / rng.integers(1, 40, size=n_rows), 20, 1500)
+
+    return pd.DataFrame(
+        {
+            "id": np.arange(1, n_rows + 1),
+            "proto": rng.choice(["tcp", "udp", "icmp"], size=n_rows, p=[0.65, 0.28, 0.07]),
+            "service": rng.choice(["-", "http", "dns", "smtp", "ssh"], size=n_rows),
+            "state": np.where(atk_mask, rng.choice(["INT", "REQ", "FIN"], size=n_rows), "FIN"),
+            "dur": dur,
+            "sbytes": sbytes,
+            "dbytes": dbytes,
+            "sload": sload,
+            "dload": dload,
+            "sttl": sttl,
+            "dttl": dttl,
+            "rate": rate,
+            "smean": smean,
+            "dmean": dmean,
+            "attack_cat": attack_cats,
+            "label": labels,
+        }
+    )
+
+
+def load_dataset(
+    train_path: str = "data/raw/UNSW_NB15_training-set.csv",
+    test_path: str = "data/raw/UNSW_NB15_testing-set.csv",
+    seed: int = 42,
+) -> Tuple[pd.DataFrame, pd.DataFrame, str]:
+    """Load UNSW-NB15 CSV splits if present, or fall back to synthetic UNSW-NB15 flows."""
+    tp, ep = Path(train_path), Path(test_path)
+    if tp.exists() and ep.exists():
+        return pd.read_csv(tp), pd.read_csv(ep), "UNSW-NB15 CSV"
+    tr = generate_synthetic_flows(n_rows=4500, seed=seed, drift_shift=0.0)
+    te = generate_synthetic_flows(n_rows=1800, seed=seed + 101, drift_shift=0.30)
+    return tr, te, "Synthetic UNSW-NB15 Fallback"
+
+
+def prepare_matrices(
+    train_df: pd.DataFrame,
+    test_df: pd.DataFrame,
+    val_size: float = 0.15,
+    skew_threshold: float = 1.0,
+    lag_steps: int = 3,
+    seed: int = 42,
+) -> Dict[str, object]:
+    """Clean missing/infinite values, encode categoricals, log1p/scale on train, and add lags."""
+    drop_cols = ["id", "attack_cat", "label"]
+
+    def _clean(df: pd.DataFrame) -> pd.DataFrame:
+        out = df.copy()
+        for col in out.select_dtypes(include=[np.number]).columns:
+            if col == "label":
+                continue
+            out[col] = out[col].replace([np.inf, -np.inf], np.nan)
+            med = out[col].median()
+            out[col] = out[col].fillna(0.0 if pd.isna(med) else med)
+        return out
+
+    tr_c = _clean(train_df)
+    te_c = _clean(test_df)
+
+    y_full = tr_c["label"].astype(int).values
+    X_full = pd.get_dummies(tr_c.drop(columns=[c for c in drop_cols if c in tr_c.columns]), dtype=float)
+
+    y_test = te_c["label"].astype(int).values
+    test_attack_cat = (
+        te_c["attack_cat"].astype(str).values
+        if "attack_cat" in te_c.columns
+        else np.where(y_test == 1, "Attack", "Normal")
+    )
+    X_test = pd.get_dummies(te_c.drop(columns=[c for c in drop_cols if c in te_c.columns]), dtype=float)
+    X_test = X_test.reindex(columns=X_full.columns, fill_value=0.0)
+
+    X_tr_df, X_va_df, y_train, y_val = train_test_split(
+        X_full, y_full, test_size=val_size, random_state=seed, stratify=y_full
+    )
+
+    num_cols = X_tr_df.select_dtypes(include=[np.number]).columns
+    skewed_cols = [
+        c for c in num_cols
+        if abs(X_tr_df[c].skew()) > skew_threshold and (X_tr_df[c] >= 0).all()
+    ]
+
+    def _log_transform(df: pd.DataFrame) -> pd.DataFrame:
+        cp = df.copy()
+        for c in skewed_cols:
+            cp[c] = np.log1p(np.clip(cp[c].values, 0.0, None))
+        return cp
+
+    scaler = StandardScaler()
+    X_tr_s = scaler.fit_transform(_log_transform(X_tr_df).values)
+    X_va_s = scaler.transform(_log_transform(X_va_df).values)
+    X_te_s = scaler.transform(_log_transform(X_test).values)
+
+    def _lag(arr: np.ndarray) -> np.ndarray:
+        if len(arr) <= lag_steps:
+            return arr
+        cols = []
+        for lag in range(lag_steps + 1):
+            shifted = np.zeros_like(arr)
+            if lag == 0:
+                shifted = arr
+            else:
+                shifted[lag:] = arr[:-lag]
+            cols.append(shifted)
+        return np.hstack(cols)
+
+    return {
+        "X_train": _lag(X_tr_s),
+        "y_train": y_train,
+        "X_val": _lag(X_va_s),
+        "y_val": y_val,
+        "X_test": _lag(X_te_s),
+        "y_test": y_test,
+        "test_attack_cat": test_attack_cat,
+    }
+
+
+def js_divergence(p: np.ndarray, q: np.ndarray, eps: float = 1e-12) -> float:
+    p_n = np.asarray(p, dtype=float) + eps
+    q_n = np.asarray(q, dtype=float) + eps
+    p_n /= p_n.sum()
+    q_n /= q_n.sum()
+    m = 0.5 * (p_n + q_n)
+    return float(0.5 * (np.sum(p_n * np.log(p_n / m)) + np.sum(q_n * np.log(q_n / m))))
+
